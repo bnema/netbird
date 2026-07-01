@@ -14,6 +14,12 @@ import (
 	"golang.org/x/term"
 )
 
+type windowChanger interface {
+	WindowChange(h, w int) error
+}
+
+type terminalSizeFunc func(fd int) (width, height int, err error)
+
 func (c *Client) setupTerminalMode(ctx context.Context, session *ssh.Session) error {
 	stdinFd := int(os.Stdin.Fd())
 
@@ -39,27 +45,38 @@ func (c *Client) setupTerminalMode(ctx context.Context, session *ssh.Session) er
 	c.terminalFd = fd
 
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGWINCH)
 
 	go func() {
 		defer signal.Stop(sigChan)
-		select {
-		case <-ctx.Done():
-			if err := term.Restore(fd, state); err != nil {
-				log.Debugf("restore terminal state: %v", err)
-			}
-		case sig := <-sigChan:
-			if err := term.Restore(fd, state); err != nil {
-				log.Debugf("restore terminal state: %v", err)
-			}
-			signal.Reset(sig)
-			s, ok := sig.(syscall.Signal)
-			if !ok {
-				log.Debugf("signal %v is not a syscall.Signal: %T", sig, sig)
+		for {
+			select {
+			case <-ctx.Done():
+				if err := term.Restore(fd, state); err != nil {
+					log.Debugf("restore terminal state: %v", err)
+				}
 				return
-			}
-			if err := syscall.Kill(syscall.Getpid(), s); err != nil {
-				log.Debugf("kill process with signal %v: %v", s, err)
+			case sig := <-sigChan:
+				if sig == syscall.SIGWINCH {
+					if err := sendTerminalWindowChange(session, fd, term.GetSize); err != nil {
+						log.Debugf("terminal resize: %v", err)
+					}
+					continue
+				}
+
+				if err := term.Restore(fd, state); err != nil {
+					log.Debugf("restore terminal state: %v", err)
+				}
+				signal.Reset(sig)
+				s, ok := sig.(syscall.Signal)
+				if !ok {
+					log.Debugf("signal %v is not a syscall.Signal: %T", sig, sig)
+					return
+				}
+				if err := syscall.Kill(syscall.Getpid(), s); err != nil {
+					log.Debugf("kill process with signal %v: %v", s, err)
+				}
+				return
 			}
 		}
 	}()
@@ -67,7 +84,18 @@ func (c *Client) setupTerminalMode(ctx context.Context, session *ssh.Session) er
 	return nil
 }
 
-func (c *Client) setupNonTerminalMode(_ context.Context, session *ssh.Session) error {
+func sendTerminalWindowChange(session windowChanger, fd int, getSize terminalSizeFunc) error {
+	w, h, err := getSize(fd)
+	if err != nil {
+		return fmt.Errorf("get terminal size after resize: %w", err)
+	}
+	if err := session.WindowChange(h, w); err != nil {
+		return fmt.Errorf("send terminal window change: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) setupNonTerminalMode(_ context.Context, _ *ssh.Session) error {
 	return nil
 }
 
